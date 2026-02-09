@@ -1,21 +1,40 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import { GeneratedAnalysis, IntelligenceItem, Region, ReportType, ConfidenceLevel } from "../types";
 
-const apiKey = process.env.API_KEY || '';
-
-// Initialize client
-const ai = new GoogleGenAI({ apiKey });
+// Helper function to safely get the API key
+const getApiKey = (): string => {
+  try {
+    // Check global scope first (some environments attach it to window)
+    // @ts-ignore
+    if (typeof window !== 'undefined' && window.env && window.env.API_KEY) {
+       // @ts-ignore
+       return window.env.API_KEY;
+    }
+    // Check standard process.env (Vercel/Node)
+    if (typeof process !== 'undefined' && process.env) {
+      return process.env.API_KEY || '';
+    }
+  } catch (e) {
+    console.warn("Environment variable access failed", e);
+  }
+  return '';
+};
 
 export const generateAssessment = async (
   contextData: IntelligenceItem[],
   userPrompt?: string,
   language: string = 'en'
 ): Promise<GeneratedAnalysis> => {
+  const apiKey = getApiKey();
+  
   if (!apiKey) {
-    throw new Error("API Key is missing. Check environment variables.");
+    console.error("API Key is missing. Assessment generation aborted.");
+    throw new Error("API Key is missing.");
   }
 
-  // 1. Construct the context from selected intelligence items
+  const ai = new GoogleGenAI({ apiKey });
+
+  // 1. Construct the context
   const contextString = contextData.map(item => 
     `[ID: ${item.id}] Date: ${item.timestamp}, Region: ${item.region}, Type: ${item.type}, Impact: ${item.impactScore}/100\nTitle: ${item.title}\nSummary: ${item.summary}\nSources: ${item.sources.map(s => s.name).join(', ')}`
   ).join('\n---\n');
@@ -29,7 +48,7 @@ export const generateAssessment = async (
     2. TONE: Professional, detached, analytical (Military/Intelligence style).
     3. STRUCTURE: Executive Summary, Strategic Assessment, Risks, Scenarios.
     4. CONFIDENCE: explicitly state your confidence based on source reliability.
-    5. LANGUAGE: The output MUST be in the '${language}' language. However, the JSON keys must remain in English (e.g., 'executiveSummary', 'strategicAssessment').
+    5. LANGUAGE: The output MUST be in the '${language}' language. However, the JSON keys must remain in English.
     6. No markdown code blocks in the JSON output.
   `;
 
@@ -86,16 +105,19 @@ export const generateAssessment = async (
   }
 };
 
-// --- REAL-TIME INTEL FETCHING ---
-
 export const fetchLiveIntel = async (language: string = 'en'): Promise<IntelligenceItem[]> => {
-    if (!apiKey) return [];
+    const apiKey = getApiKey();
+    
+    if (!apiKey) {
+      console.warn("No API Key found. Returning empty list to prevent crash.");
+      return [];
+    }
 
+    const ai = new GoogleGenAI({ apiKey });
     const now = new Date();
     const twoDaysAgo = new Date(now.getTime() - (48 * 60 * 60 * 1000));
     const dateString = now.toLocaleDateString();
     
-    // We cannot use JSON schema with googleSearch tool easily, so we prompt for a structured text format and parse it.
     const prompt = `
       Perform a Google Search for the top 5 most critical geopolitical security events from the last 24 hours.
       Date Context: Today is ${dateString}.
@@ -124,7 +146,6 @@ export const fetchLiveIntel = async (language: string = 'en'): Promise<Intellige
       
       For 'region', use one of: Global, Eastern Europe, Middle East, Indo-Pacific, Africa (Sahel), North Africa, Latin America.
       For 'type', use one of: SITREP, FLASH, DEEP_DIVE.
-      Ensure coordinates are roughly accurate for the location of the event.
     `;
 
     try {
@@ -139,22 +160,20 @@ export const fetchLiveIntel = async (language: string = 'en'): Promise<Intellige
         const text = response.text;
         if (!text) return [];
 
-        // Extract JSON from the text (Gemini might wrap it in ```json ... ```)
         const jsonMatch = text.match(/\[[\s\S]*\]/);
         if (!jsonMatch) return [];
 
         const parsedData = JSON.parse(jsonMatch[0]);
         
-        // Map to IntelligenceItem
         return parsedData.map((item: any, index: number) => ({
             id: `live-${Date.now()}-${index}`,
             title: item.title,
             summary: item.summary,
-            timestamp: new Date().toISOString(), // Use request time as receipt time
+            timestamp: new Date().toISOString(),
             region: mapRegion(item.region),
             coordinates: item.coordinates || { lat: 0, lng: 0 },
             type: mapType(item.type),
-            confidence: ConfidenceLevel.VERIFIED, // It's from Search Grounding
+            confidence: ConfidenceLevel.VERIFIED,
             sources: [{ id: 'google-search', name: 'Live Web Search', type: 'GOV', reliabilityScore: 90 }],
             tags: ['Live', 'OSINT'],
             impactScore: item.impactScore || 50
@@ -167,7 +186,7 @@ export const fetchLiveIntel = async (language: string = 'en'): Promise<Intellige
 };
 
 const mapRegion = (str: string): Region => {
-    const s = str.toLowerCase();
+    const s = str ? str.toLowerCase() : '';
     if (s.includes('north') && s.includes('africa')) return Region.NORTH_AFRICA;
     if (s.includes('sahel')) return Region.AFRICA_SAHEL;
     if (s.includes('middle')) return Region.MIDDLE_EAST;
@@ -178,7 +197,7 @@ const mapRegion = (str: string): Region => {
 };
 
 const mapType = (str: string): ReportType => {
-    const s = str.toUpperCase();
+    const s = str ? str.toUpperCase() : '';
     if (s.includes('FLASH')) return ReportType.FLASH;
     if (s.includes('PREDICTIVE')) return ReportType.PREDICTIVE;
     if (s.includes('DEEP')) return ReportType.DEEP_DIVE;
